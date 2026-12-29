@@ -1,0 +1,28 @@
+diff --git a/fs/erofs/inode.c b/fs/erofs/inode.c
+--- a/fs/erofs/inode.c
++++ b/fs/erofs/inode.c
+@@ -301,9 +301,8 @@
+ 	if (erofs_inode_is_data_compressed(EROFS_I(inode)->datalayout))
+ 		stat->attributes |= STATX_ATTR_COMPRESSED;
+ 
+-	stat->attributes |= STATX_ATTR_IMMUTABLE;
+-	stat->attributes_mask |= (STATX_ATTR_COMPRESSED |
+-				  STATX_ATTR_IMMUTABLE);
++	/* i_atime is never initialised for EROFS inodes */
++	inode->i_atime = inode->i_mtime;
+ 
+ 	generic_fillattr(inode, stat);
+ 	return 0;
+diff --git a/fs/pstore/ram_core.c b/fs/pstore/ram_core.c
+--- a/fs/pstore/ram_core.c
++++ b/fs/pstore/ram_core.c
+@@ -287,8 +287,7 @@
+ 	int ret = unlikely(__copy_from_user(buffer->data + start, s, count)) ?
+ 		-EFAULT : 0;
+ 
+-	if (IS_ENABLED(CONFIG_PSTORE_PMSG_SSPLOG) && !ret)
+-		ss_hook_pmsg(buffer->data + start, count);
++	/* ss_hook_pmsg() overflows its fixed buffer on long entries, do not call it */
+ 
+ 	persistent_ram_update_ecc(prz, start, count);
+ 	return ret;

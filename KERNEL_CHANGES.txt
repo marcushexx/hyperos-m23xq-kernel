@@ -1,0 +1,15 @@
+Kernel changes in HyperOS 3 for SM-M236B (m23xq)
+
+Base: Samsung kernel 4.19.152, firmware M236BXXSEEZB1. The binary was patched in place, 24 bytes in total.
+Offsets are relative to the start of the raw kernel image. License: GPL-2.0.
+Source-level equivalent: hyperos-m23xq.patch
+
+1) erofs_getattr(), 5 instructions at 0x465784
+   Problem: inode->i_atime is never set for EROFS inodes, so stat() returns an uninitialised access time and Android 16 aborts zygote.
+   Change:  the code that sets the statx attribute flags is replaced by: inode->i_atime = inode->i_mtime;
+
+2) persistent_ram_update_user(), 1 instruction at 0x46288c
+   Problem: ss_hook_pmsg() copies log entries into a fixed buffer without a length check. Long entries cause a kernel panic.
+   Change:  the call to ss_hook_pmsg() is removed.
+
+The ramdisk also contains Magisk (https://github.com/topjohnwu/Magisk, GPL-3.0).
