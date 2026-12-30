@@ -1,15 +1,33 @@
-Kernel changes in HyperOS 3 for SM-M236B (m23xq)
+Kernel changes in HyperOS 3 Beta 2 for SM-M236B (m23xq)
 
-Base: Samsung kernel 4.19.152, firmware M236BXXSEEZB1. The binary was patched in place, 24 bytes in total.
-Offsets are relative to the start of the raw kernel image. License: GPL-2.0.
-Source-level equivalent: hyperos-m23xq.patch
+Base: Samsung kernel 4.19.152, firmware M236BXXSEEZB1. License: GPL-2.0.
+The kernel is built from source: Samsung's source plus hyperos-m23xq.patch, configured with m23xq_hyperos.config.
+(Beta 1 used Samsung's kernel binary with changes 1 and 2 patched in place.)
 
-1) erofs_getattr(), 5 instructions at 0x465784
+1) fs/erofs/inode.c
    Problem: inode->i_atime is never set for EROFS inodes, so stat() returns an uninitialised access time and Android 16 aborts zygote.
-   Change:  the code that sets the statx attribute flags is replaced by: inode->i_atime = inode->i_mtime;
+   Change:  the modification time is reported as the access time.
 
-2) persistent_ram_update_user(), 1 instruction at 0x46288c
+2) fs/pstore/ram_core.c
    Problem: ss_hook_pmsg() copies log entries into a fixed buffer without a length check. Long entries cause a kernel panic.
-   Change:  the call to ss_hook_pmsg() is removed.
+   Change:  the call is removed.
 
-The ramdisk also contains Magisk (https://github.com/topjohnwu/Magisk, GPL-3.0).
+3) Touch screen on/off (nt36523_spi)
+   Problem: the driver waits for Samsung's framework to switch the touch panel on and off.
+   Change:  the driver follows the display state itself. By Aflaungos (commit 26496c853b).
+
+4) Proximity during calls (nt36523_spi)
+   Based on commits 4d752160df and d8a9a4491a by Aflaungos: near/far values and hover mode.
+   Added for this ROM:
+   - the low power proximity scan is requested after the panel has entered sleep, otherwise "far" is never reported
+   - the panel's 0xF0 | subcommand answer to that request is accepted as success
+
+5) Display power on (techpack/display)
+   Problem: the touch driver holds lcd_rst while proximity runs with the screen off. The panel then misses its reset and stays black.
+   Change:  a notifier event before panel power on lets the touch driver release lcd_rst and the panel supplies.
+
+6) Configuration
+   CONFIG_MODULE_SIG_FORCE is disabled. Samsung's vendor modules are signed with a key that is not public, so a rebuilt kernel could not load them. This means unsigned modules are accepted too.
+
+7) techpack/audio makefiles
+   Build fixes for GNU make 4.4. No change to the driver code.

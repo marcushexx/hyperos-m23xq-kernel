@@ -1,28 +1,1570 @@
+diff --git a/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx.c b/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx.c
+--- a/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx.c
++++ b/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx.c
+@@ -25,6 +25,15 @@
+ #include <linux/of_gpio.h>
+ #include <linux/of_irq.h>
+ 
++#if IS_ENABLED(CONFIG_SEC_PANEL_NOTIFIER)
++#include <linux/sec_panel_notifier.h>
++#else
++#include "../../../techpack/display/msm/samsung/ss_panel_notify.h"
++#endif
++
++extern int ss_panel_notifier_register(struct notifier_block *nb);
++extern int ss_panel_notifier_unregister(struct notifier_block *nb);
++
+ #include "nt36xxx.h"
+ #if NVT_TOUCH_ESD_PROTECT
+ #include <linux/jiffies.h>
+@@ -46,8 +55,6 @@
+ extern void nvt_extra_proc_deinit(void);
+ #endif
+ 
+-
+-
+ struct nvt_ts_data *ts;
+ 
+ uint32_t ENG_RST_ADDR  = 0x7FFF80;
+@@ -144,6 +151,7 @@
+ 
+ #if IS_ENABLED(CONFIG_INPUT_SEC_SECURE_TOUCH)
+ static irqreturn_t nvt_ts_work_func(int irq, void *data);
++static void nvt_ts_prox_scan_work(struct work_struct *work);
+ irqreturn_t secure_filter_interrupt(struct nvt_ts_data *ts)
+ {
+ 	mutex_lock(&ts->secure_lock);
+@@ -1601,10 +1609,6 @@
+ 	input_info(true, dev, "%s: AOT mode %s\n",
+ 				__func__, platdata->enable_settings_aot ? "ON" : "OFF");
+ 
+-	platdata->enable_sysinput_enabled = of_property_read_bool(np, "novatek,enable_sysinput_enabled");
+-	input_info(true, dev, "%s: Sysinput enabled %s\n",
+-				__func__, platdata->enable_sysinput_enabled ? "ON" : "OFF");
+-
+ 	platdata->prox_lp_scan_enabled = of_property_read_bool(np, "novatek,prox_lp_scan_enabled");
+ 	input_info(true, dev, "%s: Prox LP Scan enabled %s\n",
+ 				__func__, platdata->prox_lp_scan_enabled ? "ON" : "OFF");
+@@ -2399,12 +2403,14 @@
+ 
+ 	status = p_event_proximity->status;
+ 
+-	input_info(true, &ts->client->dev,"proximity->status = %d\n", status);
+-
+-	input_info(true, &ts->client->dev, "%s hover : %d\n", __func__, status);
+-	ts->hover_event = status;
+-	input_report_abs(ts->input_dev_proximity, ABS_MT_CUSTOM, status);
+-	input_sync(ts->input_dev_proximity);
++	if (ts->power_status == LP_MODE_STATUS || !ts->touch_count) {
++		status = (status == 5 || !status);
++		input_info(true, &ts->client->dev,"proximity->status = %d\n", status);
++		input_info(true, &ts->client->dev, "%s hover : %d\n", __func__, status);
++		ts->hover_event = status;
++		input_report_abs(ts->input_dev_proximity, ABS_MT_CUSTOM, status);
++		input_sync(ts->input_dev_proximity);
++	}
+ 
+ #if 0
+ 	switch (p_event_proximity->status) {
+@@ -2862,6 +2868,30 @@
+ 	mutex_unlock(&ts->lock);
+ }
+ 
++int nvt_panel_notifier_callback(struct notifier_block *n, unsigned long data, void *v)
++{
++	struct panel_state_data *d = (struct panel_state_data *)v;
++
++	if (data == PANEL_EVENT_PRE_POWER_ON) {
++		if (ts->power_status == LP_MODE_STATUS)
++			nvt_ts_early_resume(&ts->client->dev);
++	} else if (data == PANEL_EVENT_STATE_CHANGED) {
++	    if (d->state == PANEL_ON) {
++	    	input_info(true, &ts->client->dev, "%s: Screen on, resume touch\n", __func__);
++		nvt_ts_resume(&ts->client->dev);
++	    } else if (d->state == PANEL_OFF) {
++		input_info(true, &ts->client->dev, "%s: Screen off, suspend touch\n", __func__);
++		nvt_ts_suspend(&ts->client->dev);
++	    }
++	}
++	return 0;
++}
++
++static struct notifier_block nvt_panel_notifier_callback_notifier = {
++	.notifier_call = nvt_panel_notifier_callback,
++	.priority = 1,
++};
++
+ static int tsp_vbus_notification(struct notifier_block *nb,
+ 		unsigned long cmd, void *data)
+ {
+@@ -3059,6 +3089,8 @@
+ 	mutex_init(&ts->lock);
+ 	mutex_init(&ts->xbuf_lock);
+ 
++	ss_panel_notifier_register(&nvt_panel_notifier_callback_notifier);
++
+ 	//---eng reset before TP_RESX high
+ 	ts->power_status = POWER_ON_STATUS;
+ 	nvt_eng_reset();
+@@ -3210,6 +3242,7 @@
+ 
+ 	INIT_DELAYED_WORK(&ts->work_print_info, nvt_print_info_work);
+ 	INIT_DELAYED_WORK(&ts->work_read_info, nvt_read_info_work);
++	INIT_DELAYED_WORK(&ts->work_prox_scan, nvt_ts_prox_scan_work);
+ 	schedule_delayed_work(&ts->work_read_info, msecs_to_jiffies(100));
+ 
+ 	//---set device node---
+@@ -3398,6 +3431,8 @@
+ 	nvt_flash_proc_deinit();
+ #endif
+ 
++	ss_panel_notifier_unregister(&nvt_panel_notifier_callback_notifier);
++
+ #if IS_ENABLED(CONFIG_VBUS_NOTIFIER)
+ 	vbus_notifier_unregister(&ts->vbus_nb);
+ #endif
+@@ -3412,6 +3447,7 @@
+ #endif
+ 
+ 	cancel_delayed_work_sync(&ts->work_read_info);
++	cancel_delayed_work_sync(&ts->work_prox_scan);
+ 
+ 	if (ts->platdata->support_ear_detect)
+ 		device_init_wakeup(&ts->input_dev->dev, 0);
+@@ -3499,6 +3535,7 @@
+ #endif /* #if NVT_TOUCH_ESD_PROTECT */
+ 
+ 	cancel_delayed_work_sync(&ts->work_read_info);
++	cancel_delayed_work_sync(&ts->work_prox_scan);
+ 
+ 	ts->power_status = POWER_OFF_STATUS;
+ 
+@@ -3659,6 +3696,33 @@
+ 
+ 	input_info(true, &ts->client->dev, "%s: called(%d)\n", __func__, ts->lowpower_mode);
+ }
++
++/*
++ * The IC only reports "far" with the panel asleep if the low power proximity
++ * scan is on. Request it once the panel has entered sleep; the firmware reload
++ * in nvt_ts_resume() clears it.
++ */
++#define PROX_SCAN_DELAY_MS	300
++#define PROX_SCAN_RETRY_MS	200
++#define PROX_SCAN_RETRY_MAX	5
++
++static void nvt_ts_prox_scan_work(struct work_struct *work)
++{
++	struct nvt_ts_data *ts = container_of(work, struct nvt_ts_data,
++						work_prox_scan.work);
++	int ret = 0;
++
++	mutex_lock(&ts->lock);
++	if (!ts->shutdown_called && ts->power_status == LP_MODE_STATUS &&
++			ts->ear_detect_mode && !ts->hover_event)
++		ret = set_prox_lp_scan_detect(ts, 1, false);
++	mutex_unlock(&ts->lock);
++
++	if (ret && ts->prox_scan_retry++ < PROX_SCAN_RETRY_MAX)
++		schedule_delayed_work(&ts->work_prox_scan,
++				msecs_to_jiffies(PROX_SCAN_RETRY_MS));
++}
++
+ static void nvt_ts_set_ed_mode(struct nvt_ts_data *ts)
+ {
+ 	nvt_ts_lcd_power_ctrl(true);
+@@ -3670,6 +3734,11 @@
+ 
+ 	enable_irq_wake(ts->client->irq);
+ 
++	/* keep the system awake until the scan request has been sent */
++	pm_wakeup_event(&ts->client->dev, 2000);
++	ts->prox_scan_retry = 0;
++	schedule_delayed_work(&ts->work_prox_scan, msecs_to_jiffies(PROX_SCAN_DELAY_MS));
++
+ 	input_info(true, &ts->client->dev, "%s: called(%d)\n", __func__, ts->lowpower_mode);
+ }
+ static void nvt_ts_set_icoff_mode(struct nvt_ts_data *ts)
+@@ -3703,6 +3772,7 @@
+ 	cancel_delayed_work_sync(&ts->work_vbus);
+ #endif
+ 	cancel_delayed_work_sync(&ts->work_read_info);
++	cancel_delayed_work_sync(&ts->work_prox_scan);
+ 
+ 	if (ts->shutdown_called) {
+ 		input_err(true, &ts->client->dev, "%s shutdown was called\n", __func__);
+@@ -3764,6 +3834,7 @@
+ 	input_info(true, &ts->client->dev, "%s : start(%d)\n", __func__, ts->power_status);
+ 
+ 	cancel_delayed_work_sync(&ts->work_read_info);
++	cancel_delayed_work_sync(&ts->work_prox_scan);
+ 
+ 	if (ts->shutdown_called) {
+ 		input_err(true, &ts->client->dev, "%s shutdown was called\n", __func__);
+@@ -3805,6 +3876,7 @@
+ 
+ 	ts->lcd_esd_recovery = 0;
+ 	cancel_delayed_work_sync(&ts->work_read_info);
++	cancel_delayed_work_sync(&ts->work_prox_scan);
+ 
+ 	if (ts->shutdown_called) {
+ 		input_err(true, &ts->client->dev, "%s shutdown was called\n", __func__);
+@@ -3816,6 +3888,10 @@
+ 		return 0;
+ 	}
+ 
++	/* suspend was handled after the panel had been powered on again */
++	if (ts->power_status == LP_MODE_STATUS)
++		nvt_ts_early_resume(dev);
++
+ 	mutex_lock(&ts->lock);
+ 
+ 	if (ts->power_status == LP_MODE_EXIT) {
+diff --git a/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx.h b/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx.h
+--- a/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx.h
++++ b/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx.h
+@@ -80,14 +80,12 @@
+ //---SPI driver info.---
+ #define NVT_SPI_NAME "NVT-ts"
+ 
+-#if 0
+ #if NVT_DEBUG
+ #define NVT_LOG(fmt, args...)    pr_err("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
+ #else
+ #define NVT_LOG(fmt, args...)    pr_info("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
+ #endif
+ #define NVT_ERR(fmt, args...)    pr_err("[%s] %s %d: " fmt, NVT_SPI_NAME, __func__, __LINE__, ##args)
+-#endif
+ 
+ //---Input device info.---
+ //#define NVT_TS_NAME "NVTCapacitiveTouchScreen"
+@@ -254,7 +252,6 @@
+ 	struct pinctrl *pinctrl;
+ 	bool support_ear_detect;
+ 	bool enable_settings_aot;
+-	bool enable_sysinput_enabled;
+ 	bool prox_lp_scan_enabled;
+ 	bool enable_glove_mode;
+ 	const char *firmware_name;
+@@ -328,6 +325,8 @@
+ 	u16 landscape_deadzone[2];
+ 
+ 	struct delayed_work work_read_info;
++	struct delayed_work work_prox_scan;
++	int prox_scan_retry;
+ 	struct delayed_work work_print_info;
+ 	u32 print_info_cnt_open;
+ 	u32 print_info_cnt_release;
+@@ -628,10 +627,11 @@
+ int nvt_get_checksum(struct nvt_ts_data *ts, u8 *csum_result, u8 csum_size);
+ int32_t nvt_set_page(uint32_t addr);
+ #if PROXIMITY_FUNCTION
+-int set_ear_detect(struct nvt_ts_data *ts, int mode, bool print_log);
+-int nvt_ts_mode_switch_extened(struct nvt_ts_data *ts, u8 *cmd, u8 len, bool print_log);
++int set_ear_detect(struct nvt_ts_data *ts, int mode, bool stored);
++int set_prox_lp_scan_detect(struct nvt_ts_data *ts, int mode, bool stored);
++int nvt_ts_mode_switch_extended(struct nvt_ts_data *ts, u8 *cmd, u8 len, bool stored);
+ #endif
+-int nvt_ts_mode_switch(struct nvt_ts_data *ts, u8 cmd, bool print_log);
++int nvt_ts_mode_switch(struct nvt_ts_data *ts, u8 cmd, bool stored);
+ int pinctrl_configure(struct nvt_ts_data *ts, bool enable);
+ void nvt_irq_enable(bool enable);
+ bool nvt_ts_lcd_power_check(void);
+diff --git a/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx_sec_fn.c b/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx_sec_fn.c
+--- a/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx_sec_fn.c
++++ b/drivers/input/touchscreen/novatek/nt36523_spi/nt36xxx_sec_fn.c
+@@ -1580,12 +1580,12 @@
+ 	return mode_masked;
+ }
+ 
+-int nvt_ts_mode_switch(struct nvt_ts_data *ts, u8 cmd, bool print_log)
++int nvt_ts_mode_switch(struct nvt_ts_data *ts, u8 cmd, bool stored)
+ {
+ 	int i, retry = 5;
+ 	u8 buf[3] = { 0 };
+ 
+-	input_info(true, &ts->client->dev, "%s : cmd(0x%X)\n", __func__, cmd);
++	input_info(true, &ts->client->dev, "%s : cmd(0x%X) stored(%d)\n", __func__, cmd, stored);
+ 
+ 	//---set xdata index to EVENT BUF ADDR---
+ 	nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
+@@ -1621,23 +1621,25 @@
+ 		return -EIO;
+ 	}
+ 
+-	if (print_log) {
+-		u16 read_ic_mode;
+-		msleep(20);
+-		read_ic_mode = nvt_ts_mode_read(ts);
+-		input_info(true, &ts->client->dev,"%s : cmd(0x%X) sec_function : 0x%02X & nvt_ts_mode_read : 0x%02X\n",
+-					__func__, cmd, ts->sec_function, read_ic_mode);
+-	}
++	if (stored) {
++		msleep(10);
++
++		input_info(true, &ts->client->dev,"%s : before stored sec_function : 0x%02X\n", __func__, ts->sec_function);
++		ts->sec_function = nvt_ts_mode_read(ts);
++		input_info(true, &ts->client->dev,"%s : after  stored sec_function : 0x%02X\n", __func__, ts->sec_function);
++	} else
++		input_info(true, &ts->client->dev,"%s : mode from fw 0x%02X\n", __func__, nvt_ts_mode_read(ts));
++
+ 	return 0;
+ }
+ #if PROXIMITY_FUNCTION
+-int nvt_ts_mode_switch_extended(struct nvt_ts_data *ts, u8 *cmd, u8 len, bool print_log)
++int nvt_ts_mode_switch_extended(struct nvt_ts_data *ts, u8 *cmd, u8 len, bool stored)
+ {
+ 	int i, retry = 5;
+ 	u8 buf[4] = { 0 };
+ 
+-	input_info(true, &ts->client->dev, "%s : cmd(0x%X/0x%X/0x%X)\n",
+-				__func__, cmd[0], cmd[1], cmd[2]);
++	input_info(true, &ts->client->dev, "%s : cmd(0x%X/0x%X/0x%X) stored(%d)\n",
++				__func__, cmd[0], cmd[1], cmd[2], stored);
+ 
+ 	//---set xdata index to EVENT BUF ADDR---
+ 	buf[0] = cmd[0];
+@@ -1656,23 +1658,24 @@
+ 		CTP_SPI_READ(ts->client, buf, 2);
+ 		if (buf[1] == 0x00)
+ 			break;
+-		else
+-			input_err(true, &ts->client->dev, "%s, retry:%d, buf[1]:0x%x\n", __func__, i, buf[1]);
++		/* the proximity scan command is answered with 0xF0 | subcommand */
++		if (cmd[1] == EXTENDED_CUSTOMIZED_CMD && buf[1] == (0xF0 | cmd[2]))
++			break;
++		input_err(true, &ts->client->dev, "%s, retry:%d, buf[1]:0x%x\n", __func__, i, buf[1]);
+ 	}
+ 
+ 	if (unlikely(i == retry)) {
+-		input_err(true, &ts->client->dev, "failed to switch mode - buf:0x%02X 0x%02X, cmd:0x%02X 0x%02X\n",
+-				buf[0], buf[1], cmd[0], cmd[1]);
++		input_err(true, &ts->client->dev, "failed to switch mode - 0x%02X 0x%02X\n", buf[0], buf[1]);
+ 		return -EIO;
+ 	}
+ 
+-	if (print_log) {
+-		u16 read_ic_mode;
+-		msleep(20);
+-		read_ic_mode = nvt_ts_mode_read(ts);
+-		input_info(true, &ts->client->dev,"%s : sec_function : 0x%02X & nvt_ts_mode_read : 0x%02X\n",
+-				__func__, ts->sec_function, read_ic_mode);
+-	}
++	if (stored) {
++		usleep_range(10000, 10000);
++		input_info(true, &ts->client->dev,"%s : before stored sec_function : 0x%02X\n", __func__, ts->sec_function);
++		ts->sec_function = nvt_ts_mode_read(ts);
++		input_info(true, &ts->client->dev,"%s : after  stored sec_function : 0x%02X\n", __func__, ts->sec_function);
++	} else
++		input_info(true, &ts->client->dev,"%s : mode from fw 0x%02X\n", __func__, nvt_ts_mode_read(ts));
+ 
+ 	return 0;
+ }
+@@ -2170,14 +2173,14 @@
+ }
+ 
+ #ifdef PROXIMITY_FUNCTION
+-int set_ear_detect(struct nvt_ts_data *ts, int mode, bool print_log)
++int set_ear_detect(struct nvt_ts_data *ts, int mode, bool stored)
+ {
+ 	int ret;
+ 	u8 reg;
+ 	u8 buf[3];
+ 	u8 subcmd;
+ 
+-	input_info(true, &ts->client->dev, "%s: set ear mode(%d)\n", __func__, mode);
++	input_info(true, &ts->client->dev, "%s: set ear mode(%d) stored(%d)\n", __func__, mode, stored);
+ 
+ 	reg = mode ? PROXIMITY_ENTER : PROXIMITY_LEAVE;
+ 
+@@ -2192,7 +2195,7 @@
+ 	buf[0] = EVENT_MAP_HOST_CMD;
+ 	buf[1] = reg;
+ 	buf[2] = subcmd;
+-	ret = nvt_ts_mode_switch_extended(ts, buf, 3, print_log);
++	ret = nvt_ts_mode_switch_extended(ts, buf, 3, stored);
+ 	if (ret) {
+ 		input_err(true, &ts->client->dev, "%s failed to switch ed\n", __func__);
+ 	}
+@@ -2218,7 +2221,12 @@
+ 		input_err(true, &ts->client->dev, "%s: invalid parameter %d\n", __func__, sec->cmd_param[0]);
+ 		goto out;
+ 	} else {
+-		ts->ear_detect_mode = sec->cmd_param[0];
++		/* force enable hover mode (force 5cm range / mode 3) */
++		if (ts->power_status == LP_MODE_STATUS) {
++			ts->ear_detect_mode = sec->cmd_param[0];
++		} else {
++			ts->ear_detect_mode = sec->cmd_param[0] != 0 ? 3 : 0;
++		}
+ 	}
+ 
+ 	if (ts->power_status == POWER_OFF_STATUS || ts->power_status == LP_MODE_EXIT) {
+@@ -2259,6 +2267,26 @@
+ 	input_info(true, &ts->client->dev, "%s,%d: %s\n", __func__, sec->cmd_param[0], buff);
+ }
+ 
++int set_prox_lp_scan_detect(struct nvt_ts_data *ts, int mode, bool stored)
++{
++	int ret;
++	u8 command;
++	u8 buf[3];
++
++	input_info(true, &ts->client->dev, "%s: set prox_lp_scan mode(%d) stored(%d)\n", __func__, mode, stored);
++
++	command = mode ? PROX_SLEEP_OUT : PROX_SLEEP_IN;
++
++	buf[0] = EVENT_MAP_HOST_CMD;
++    	buf[1] = EXTENDED_CUSTOMIZED_CMD;
++    	buf[2] = command;
++    	ret = nvt_ts_mode_switch_extended(ts, buf, 3, stored);
++	if (ret) {
++		input_err(true, &ts->client->dev, "%s failed to switch prox_lp_scan mode\n", __func__);
++	}
++
++	return ret;
++}
+ 
+ static void prox_lp_scan_mode(void *device_data)
+ {
+@@ -2266,9 +2294,7 @@
+ 	struct nvt_ts_data *ts = container_of(sec, struct nvt_ts_data, sec);
+ 	char buff[SEC_CMD_STR_LEN] = { 0 };
+ 	u8 mode = 0;
+-	int ret = 0;
+-	u8 buf[3] = {0};
+-	int retry = 10;
++	int ret;
+ 
+ 	sec_cmd_set_default_result(sec);
+ 
+@@ -2301,19 +2327,7 @@
+ 		goto out;
+ 	}
+ 
+-	while(retry) {
+-		buf[0] = EVENT_MAP_HOST_CMD;
+-		buf[1] = EXTENDED_CUSTOMIZED_CMD;
+-		buf[2] = mode;
+-
+-		ret = nvt_ts_mode_switch_extended(ts, buf, 3, true);
+-		if (ret) {
+-			input_err(true, &ts->client->dev, "%s, retry:%d \n", __func__, retry);
+-			retry--;
+-		} else {
+-			break;
+-		}
+-	}
++	ret = set_prox_lp_scan_detect(ts, sec->cmd_param[0], true);
+ 	if (ret) {
+ 		input_err(true, &ts->client->dev, "%s : failed to switch %s mode\n",
+ 					__func__, (mode == PROX_SLEEP_IN) ? "SLEEP_IN" : "SLEEP_OUT");
+@@ -5865,16 +5879,12 @@
+ 	if (ts->platdata->enable_settings_aot)
+ 		feature |= INPUT_FEATURE_ENABLE_SETTINGS_AOT;
+ 
+-	if (ts->platdata->enable_sysinput_enabled)
+-		feature |= INPUT_FEATURE_ENABLE_SYSINPUT_ENABLED;
+-
+ 	if (ts->platdata->prox_lp_scan_enabled)
+ 		feature |= INPUT_FEATURE_ENABLE_PROX_LP_SCAN_ENABLED;
+ 
+-	input_info(true, &ts->client->dev, "%s: %d%s%s%s\n",
++	input_info(true, &ts->client->dev, "%s: %d%s%s\n",
+ 				__func__, feature,
+ 				feature & INPUT_FEATURE_ENABLE_SETTINGS_AOT ? " aot" : "",
+-				feature & INPUT_FEATURE_ENABLE_SYSINPUT_ENABLED ? " SE" : "",
+ 				feature & INPUT_FEATURE_ENABLE_PROX_LP_SCAN_ENABLED ? " LPSCAN" : "");
+ 
+ 	return snprintf(buf, SEC_CMD_BUF_SIZE, "%d", feature);
 diff --git a/fs/erofs/inode.c b/fs/erofs/inode.c
 --- a/fs/erofs/inode.c
 +++ b/fs/erofs/inode.c
-@@ -301,9 +301,8 @@
- 	if (erofs_inode_is_data_compressed(EROFS_I(inode)->datalayout))
- 		stat->attributes |= STATX_ATTR_COMPRESSED;
- 
--	stat->attributes |= STATX_ATTR_IMMUTABLE;
--	stat->attributes_mask |= (STATX_ATTR_COMPRESSED |
--				  STATX_ATTR_IMMUTABLE);
-+	/* i_atime is never initialised for EROFS inodes */
-+	inode->i_atime = inode->i_mtime;
+@@ -306,6 +306,8 @@
+ 				  STATX_ATTR_IMMUTABLE);
  
  	generic_fillattr(inode, stat);
++	/* EROFS has no atime: report mtime so boot-time checks see a stable value */
++	stat->atime = stat->mtime;
  	return 0;
+ }
+ 
 diff --git a/fs/pstore/ram_core.c b/fs/pstore/ram_core.c
 --- a/fs/pstore/ram_core.c
 +++ b/fs/pstore/ram_core.c
-@@ -287,8 +287,7 @@
+@@ -287,9 +287,6 @@
  	int ret = unlikely(__copy_from_user(buffer->data + start, s, count)) ?
  		-EFAULT : 0;
  
 -	if (IS_ENABLED(CONFIG_PSTORE_PMSG_SSPLOG) && !ret)
 -		ss_hook_pmsg(buffer->data + start, count);
-+	/* ss_hook_pmsg() overflows its fixed buffer on long entries, do not call it */
- 
+-
  	persistent_ram_update_ecc(prz, start, count);
  	return ret;
+ }
+diff --git a/techpack/audio/Makefile b/techpack/audio/Makefile
+--- a/techpack/audio/Makefile
++++ b/techpack/audio/Makefile
+@@ -1,19 +1,19 @@
+ # auto-detect subdirs
+ ifeq ($(CONFIG_ARCH_SDXPOORWILLS), y)
+ include $(srctree)/techpack/audio/config/sdxpoorwillsauto.conf
+-export
++export $(filter CONFIG_%,$(.VARIABLES))
+ endif
+ ifeq ($(CONFIG_ARCH_SM8150), y)
+ include $(srctree)/techpack/audio/config/sm8150auto.conf
+-export
++export $(filter CONFIG_%,$(.VARIABLES))
+ endif
+ ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ include $(srctree)/techpack/audio/config/sm8150auto.conf
+-export
++export $(filter CONFIG_%,$(.VARIABLES))
+ endif
+ ifeq ($(CONFIG_ARCH_KONA), y)
+ include $(srctree)/techpack/audio/config/konaauto.conf
+-export
++export $(filter CONFIG_%,$(.VARIABLES))
+ endif
+ ifeq ($(CONFIG_ARCH_SDM660), y)
+ include $(srctree)/techpack/audio/config/sdm660auto.conf
+@@ -36,7 +36,7 @@
+ else
+ include $(srctree)/techpack/audio/config/litoauto.conf
+ endif
+-export
++export $(filter CONFIG_%,$(.VARIABLES))
+ endif
+ 
+ # Use USERINCLUDE when you must reference the UAPI directories only.
+diff --git a/techpack/audio/asoc/Kbuild b/techpack/audio/asoc/Kbuild
+--- a/techpack/audio/asoc/Kbuild
++++ b/techpack/audio/asoc/Kbuild
+@@ -9,7 +9,7 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+@@ -17,28 +17,28 @@
+ 	ifeq ($(CONFIG_ARCH_SM8150), y)
+ 		ifdef CONFIG_SND_SOC_SA8155
+ 			include $(AUDIO_ROOT)/config/sa8155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa8155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm8150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		ifdef CONFIG_SND_SOC_SA6155
+ 			include $(AUDIO_ROOT)/config/sa6155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa6155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm6150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_TRINKET), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_KONA), y)
+@@ -47,38 +47,38 @@
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_LITO), y)
+ 		include $(AUDIO_ROOT)/config/litoauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/litoautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_BENGAL), y)
+ 		include $(AUDIO_ROOT)/config/bengalauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/bengalautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ 		ifdef CONFIG_SND_SOC_SA8155
+ 			include $(AUDIO_ROOT)/config/sa8155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa8155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm8150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_QCS405), y)
+ 		include $(AUDIO_ROOT)/config/qcs405auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/qcs405autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_QTI_GVM), y)
+ 		include $(AUDIO_ROOT)/config/gvmauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/gvmautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM660), y)
+ 		include $(AUDIO_ROOT)/config/sdm660auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm660autoconf.h
+ 	endif
+ endif
+@@ -294,4 +294,3 @@
+ cpe_lsm_dlkm-y := $(CPE_LSM_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/Kbuild b/techpack/audio/asoc/codecs/Kbuild
+--- a/techpack/audio/asoc/codecs/Kbuild
++++ b/techpack/audio/asoc/codecs/Kbuild
+@@ -9,7 +9,7 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+@@ -17,28 +17,28 @@
+ 	ifeq ($(CONFIG_ARCH_SM8150), y)
+ 		ifdef CONFIG_SND_SOC_SA8155
+ 			include $(AUDIO_ROOT)/config/sa8155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa8155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm8150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		ifdef CONFIG_SND_SOC_SA6155
+ 			include $(AUDIO_ROOT)/config/sa6155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa6155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm6150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_TRINKET), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_KONA), y)
+@@ -47,32 +47,32 @@
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_LITO), y)
+ 		include $(AUDIO_ROOT)/config/litoauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/litoautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_BENGAL), y)
+ 		include $(AUDIO_ROOT)/config/bengalauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/bengalautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_QCS405), y)
+ 		include $(AUDIO_ROOT)/config/qcs405auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/qcs405autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_QTI_GVM), y)
+ 		include $(AUDIO_ROOT)/config/gvmauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/gvmautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM660), y)
+ 		include $(AUDIO_ROOT)/config/sdm660auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm660autoconf.h
+ 	endif
+ endif
+@@ -278,4 +278,3 @@
+ hdmi_dlkm-y := $(HDMICODEC_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/aqt1000/Kbuild b/techpack/audio/asoc/codecs/aqt1000/Kbuild
+--- a/techpack/audio/asoc/codecs/aqt1000/Kbuild
++++ b/techpack/audio/asoc/codecs/aqt1000/Kbuild
+@@ -9,7 +9,7 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+@@ -19,19 +19,19 @@
+ 
+ 	ifeq ($(CONFIG_ARCH_SDM670), y)
+ 		include $(AUDIO_ROOT)/config/sdm670auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm670autoconf.h
+ 	endif
+ 
+ 	ifeq ($(CONFIG_ARCH_SM8150), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ 
+ 	ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ endif
+@@ -117,4 +117,3 @@
+ aqt1000_cdc_dlkm-y := $(AQT1000_CDC_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/bolero/Kbuild b/techpack/audio/asoc/codecs/bolero/Kbuild
+--- a/techpack/audio/asoc/codecs/bolero/Kbuild
++++ b/techpack/audio/asoc/codecs/bolero/Kbuild
+@@ -11,19 +11,19 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_TRINKET), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_KONA), y)
+@@ -32,17 +32,17 @@
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_LITO), y)
+ 		include $(AUDIO_ROOT)/config/litoauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/litoautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_BENGAL), y)
+ 		include $(AUDIO_ROOT)/config/bengalauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/bengalautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_QCS405), y)
+ 		include $(AUDIO_ROOT)/config/qcs405auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/qcs405autoconf.h
+ 	endif
+ endif
+@@ -156,4 +156,3 @@
+ rx_macro_dlkm-y := $(RX_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/csra66x0/Kbuild b/techpack/audio/asoc/codecs/csra66x0/Kbuild
+--- a/techpack/audio/asoc/codecs/csra66x0/Kbuild
++++ b/techpack/audio/asoc/codecs/csra66x0/Kbuild
+@@ -10,14 +10,14 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_QCS405), y)
+ 		include $(AUDIO_ROOT)/config/qcs405auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/qcs405autoconf.h
+ 	endif
+ endif
+@@ -102,4 +102,3 @@
+ csra66x0_dlkm-y := $(CSRA66X0_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/ep92/Kbuild b/techpack/audio/asoc/codecs/ep92/Kbuild
+--- a/techpack/audio/asoc/codecs/ep92/Kbuild
++++ b/techpack/audio/asoc/codecs/ep92/Kbuild
+@@ -11,14 +11,14 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_QCS405), y)
+ 		include $(AUDIO_ROOT)/config/qcs405auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/qcs405autoconf.h
+ 	endif
+ endif
+@@ -103,4 +103,3 @@
+ ep92_dlkm-y := $(EP92_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/msm_sdw/Kbuild b/techpack/audio/asoc/codecs/msm_sdw/Kbuild
+--- a/techpack/audio/asoc/codecs/msm_sdw/Kbuild
++++ b/techpack/audio/asoc/codecs/msm_sdw/Kbuild
+@@ -10,14 +10,14 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_SDM660), y)
+ 		include $(AUDIO_ROOT)/config/sdm660auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm660autoconf.h
+ 	endif
+ endif
+@@ -106,4 +106,3 @@
+ msm_sdw_dlkm-y := $(MSM_SDW_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/rouleur/Kbuild b/techpack/audio/asoc/codecs/rouleur/Kbuild
+--- a/techpack/audio/asoc/codecs/rouleur/Kbuild
++++ b/techpack/audio/asoc/codecs/rouleur/Kbuild
+@@ -18,7 +18,7 @@
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_BENGAL), y)
+ 		include $(AUDIO_ROOT)/config/bengalauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/bengalautoconf.h
+ 	endif
+ endif
+@@ -117,4 +117,3 @@
+ pm2250_spmi_dlkm-y := $(PM2250_SPMI_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/sdm660_cdc/Kbuild b/techpack/audio/asoc/codecs/sdm660_cdc/Kbuild
+--- a/techpack/audio/asoc/codecs/sdm660_cdc/Kbuild
++++ b/techpack/audio/asoc/codecs/sdm660_cdc/Kbuild
+@@ -10,14 +10,14 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_SDM660), y)
+ 		include $(AUDIO_ROOT)/config/sdm660auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm660autoconf.h
+ 	endif
+ endif
+@@ -112,4 +112,3 @@
+ digital_cdc_dlkm-y := $(DIGITAL_CDC_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/tas2562/Kbuild b/techpack/audio/asoc/codecs/tas2562/Kbuild
+--- a/techpack/audio/asoc/codecs/tas2562/Kbuild
++++ b/techpack/audio/asoc/codecs/tas2562/Kbuild
+@@ -11,44 +11,44 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.9
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.9
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_SDM845), y)
+ 		include $(AUDIO_ROOT)/config/sdm845auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm845autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM670), y)
+ 		include $(AUDIO_ROOT)/config/sdm670auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm670autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM450), y)
+ 		include $(AUDIO_ROOT)/config/sdm670auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm670autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_TRINKET), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM8150), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ endif
+@@ -144,4 +144,3 @@
+ tas2562_dlkm-y := $(TAS2562_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/tas256x/Kbuild b/techpack/audio/asoc/codecs/tas256x/Kbuild
+--- a/techpack/audio/asoc/codecs/tas256x/Kbuild
++++ b/techpack/audio/asoc/codecs/tas256x/Kbuild
+@@ -9,44 +9,44 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_SDM845), y)
+ 		include $(AUDIO_ROOT)/config/sdm845auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm845autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM670), y)
+ 		include $(AUDIO_ROOT)/config/sdm670auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm670autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM450), y)
+ 		include $(AUDIO_ROOT)/config/sdm670auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm670autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_TRINKET), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM8150), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ endif
+@@ -151,4 +151,3 @@
+ tas256x_dlkm-y := $(TAS256x_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/wcd934x/Kbuild b/techpack/audio/asoc/codecs/wcd934x/Kbuild
+--- a/techpack/audio/asoc/codecs/wcd934x/Kbuild
++++ b/techpack/audio/asoc/codecs/wcd934x/Kbuild
+@@ -11,34 +11,34 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_TRINKET), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM8150), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM660), y)
+ 		include $(AUDIO_ROOT)/config/sdm660auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm660autoconf.h
+ 	endif
+ endif
+@@ -123,4 +123,3 @@
+ wcd934x_dlkm-y := $(WCD934X_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/wcd937x/Kbuild b/techpack/audio/asoc/codecs/wcd937x/Kbuild
+--- a/techpack/audio/asoc/codecs/wcd937x/Kbuild
++++ b/techpack/audio/asoc/codecs/wcd937x/Kbuild
+@@ -18,22 +18,22 @@
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_TRINKET), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_BENGAL), y)
+ 		include $(AUDIO_ROOT)/config/bengalauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/bengalautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_LITO), y)
+ 		include $(AUDIO_ROOT)/config/litoauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/litoautoconf.h
+ 	endif
+ endif
+@@ -125,4 +125,3 @@
+ wcd937x_slave_dlkm-y := $(WCD937X_SLAVE_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/wcd938x/Kbuild b/techpack/audio/asoc/codecs/wcd938x/Kbuild
+--- a/techpack/audio/asoc/codecs/wcd938x/Kbuild
++++ b/techpack/audio/asoc/codecs/wcd938x/Kbuild
+@@ -9,7 +9,7 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+@@ -20,7 +20,7 @@
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_LITO), y)
+ 		include $(AUDIO_ROOT)/config/litoauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/litoautoconf.h
+ 	endif
+ 
+@@ -113,4 +113,3 @@
+ wcd938x_slave_dlkm-y := $(WCD938X_SLAVE_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/asoc/codecs/wsa883x/Kbuild b/techpack/audio/asoc/codecs/wsa883x/Kbuild
+--- a/techpack/audio/asoc/codecs/wsa883x/Kbuild
++++ b/techpack/audio/asoc/codecs/wsa883x/Kbuild
+@@ -9,7 +9,7 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+@@ -104,4 +104,3 @@
+ wsa883x_dlkm-y := $(WSA883X_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/dsp/Kbuild b/techpack/audio/dsp/Kbuild
+--- a/techpack/audio/dsp/Kbuild
++++ b/techpack/audio/dsp/Kbuild
+@@ -9,7 +9,7 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+@@ -17,17 +17,17 @@
+ 	ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		ifdef CONFIG_SND_SOC_SA6155
+ 			include $(AUDIO_ROOT)/config/sa6155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa6155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm6150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_TRINKET), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_KONA), y)
+@@ -36,49 +36,49 @@
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_LITO), y)
+ 		include $(AUDIO_ROOT)/config/litoauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/litoautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_BENGAL), y)
+ 		include $(AUDIO_ROOT)/config/bengalauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/bengalautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM8150), y)
+ 		ifdef CONFIG_SND_SOC_SA8155
+ 			include $(AUDIO_ROOT)/config/sa8155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa8155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm8150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ 		ifdef CONFIG_SND_SOC_SA8155
+ 			include $(AUDIO_ROOT)/config/sa8155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa8155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm8150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_QCS405), y)
+ 		include $(AUDIO_ROOT)/config/qcs405auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/qcs405autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_QTI_GVM), y)
+ 		include $(AUDIO_ROOT)/config/gvmauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/gvmautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM660), y)
+ 		include $(AUDIO_ROOT)/config/sdm660auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm660autoconf.h
+ 	endif
+ endif
+@@ -268,4 +268,3 @@
+ q6_notifier_dlkm-y := $(QDSP6_NOTIFIER_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/dsp/codecs/Kbuild b/techpack/audio/dsp/codecs/Kbuild
+--- a/techpack/audio/dsp/codecs/Kbuild
++++ b/techpack/audio/dsp/codecs/Kbuild
+@@ -9,19 +9,19 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+ ifeq ($(KERNEL_BUILD), 0)
+ 	ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_TRINKET), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_KONA), y)
+@@ -30,37 +30,37 @@
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_LITO), y)
+ 		include $(AUDIO_ROOT)/config/litoauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/litoautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_BENGAL), y)
+ 		include $(AUDIO_ROOT)/config/bengalauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/bengalautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM8150), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ 		include $(AUDIO_ROOT)/config/sm8150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_QCS405), y)
+ 		include $(AUDIO_ROOT)/config/qcs405auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/qcs405autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_QTI_GVM), y)
+ 		include $(AUDIO_ROOT)/config/gvmauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/gvmautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM660), y)
+ 		include $(AUDIO_ROOT)/config/sdm660auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm660autoconf.h
+ 	endif
+ endif
+@@ -163,4 +163,3 @@
+ native_dlkm-y := $(NATIVE_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/ipc/Kbuild b/techpack/audio/ipc/Kbuild
+--- a/techpack/audio/ipc/Kbuild
++++ b/techpack/audio/ipc/Kbuild
+@@ -18,17 +18,17 @@
+         ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		ifdef CONFIG_SND_SOC_SA6155
+ 			include $(AUDIO_ROOT)/config/sa6155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa6155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm6150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 		endif
+         endif
+         ifeq ($(CONFIG_ARCH_TRINKET), y)
+                 include $(AUDIO_ROOT)/config/sm6150auto.conf
+-                export
++                export $(filter CONFIG_%,$(.VARIABLES))
+                 INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+         endif
+ 	ifeq ($(CONFIG_ARCH_KONA), y)
+@@ -37,49 +37,49 @@
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_LITO), y)
+ 		include $(AUDIO_ROOT)/config/litoauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/litoautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_BENGAL), y)
+ 		include $(AUDIO_ROOT)/config/bengalauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/bengalautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM8150), y)
+ 		ifdef CONFIG_SND_SOC_SA8155
+ 			include $(AUDIO_ROOT)/config/sa8155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa8155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm8150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_QCS405), y)
+ 		include $(AUDIO_ROOT)/config/qcs405auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/qcs405autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ 		ifdef CONFIG_SND_SOC_SA8155
+ 			include $(AUDIO_ROOT)/config/sa8155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa8155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm8150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_QTI_GVM), y)
+ 		include $(AUDIO_ROOT)/config/gvmauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/gvmautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM660), y)
+ 		include $(AUDIO_ROOT)/config/sdm660auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm660autoconf.h
+ 	endif
+ endif
+@@ -192,4 +192,3 @@
+ wglink_dlkm-y := $(WDSP_GLINK)
+ 
+ # inject some build related information
+-CDEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/audio/soc/Kbuild b/techpack/audio/soc/Kbuild
+--- a/techpack/audio/soc/Kbuild
++++ b/techpack/audio/soc/Kbuild
+@@ -9,7 +9,7 @@
+ ifeq ($(KERNEL_BUILD), 1)
+ 	# These are configurable via Kconfig for kernel-based builds
+ 	# Need to explicitly configure for Android-based builds
+-	AUDIO_BLD_DIR := $(shell pwd)/kernel/msm-4.19
++	AUDIO_BLD_DIR := $(CURDIR)/kernel/msm-4.19
+ 	AUDIO_ROOT := $(AUDIO_BLD_DIR)/techpack/audio
+ endif
+ 
+@@ -17,11 +17,11 @@
+ 	ifeq ($(CONFIG_ARCH_SM8150), y)
+ 		ifdef CONFIG_SND_SOC_SA8155
+ 			include $(AUDIO_ROOT)/config/sa8155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa8155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm8150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 		endif
+ 	endif
+@@ -31,54 +31,54 @@
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_LITO), y)
+ 		include $(AUDIO_ROOT)/config/litoauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/litoautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_BENGAL), y)
+ 		include $(AUDIO_ROOT)/config/bengalauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/bengalautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SM6150), y)
+ 		ifdef CONFIG_SND_SOC_SA6155
+ 			include $(AUDIO_ROOT)/config/sa6155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa6155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm6150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_TRINKET), y)
+ 		include $(AUDIO_ROOT)/config/sm6150auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sm6150autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDMSHRIKE), y)
+ 		ifdef CONFIG_SND_SOC_SA8155
+ 			include $(AUDIO_ROOT)/config/sa8155auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sa8155autoconf.h
+ 		else
+ 			include $(AUDIO_ROOT)/config/sm8150auto.conf
+-			export
++			export $(filter CONFIG_%,$(.VARIABLES))
+ 			INCS    +=  -include $(AUDIO_ROOT)/config/sm8150autoconf.h
+ 		endif
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_QCS405), y)
+ 		include $(AUDIO_ROOT)/config/qcs405auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/qcs405autoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_QTI_GVM), y)
+ 		include $(AUDIO_ROOT)/config/gvmauto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/gvmautoconf.h
+ 	endif
+ 	ifeq ($(CONFIG_ARCH_SDM660), y)
+ 		include $(AUDIO_ROOT)/config/sdm660auto.conf
+-		export
++		export $(filter CONFIG_%,$(.VARIABLES))
+ 		INCS    +=  -include $(AUDIO_ROOT)/config/sdm660autoconf.h
+ 	endif
+ endif
+@@ -213,4 +213,3 @@
+ wcd_spi_acc_ctl_dlkm-y := $(WCD_SPI_ACC_CTL_OBJS)
+ 
+ # inject some build related information
+-DEFINES += -DBUILD_TIMESTAMP=\"$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')\"
+diff --git a/techpack/display/msm/dsi/dsi_panel.c b/techpack/display/msm/dsi/dsi_panel.c
+--- a/techpack/display/msm/dsi/dsi_panel.c
++++ b/techpack/display/msm/dsi/dsi_panel.c
+@@ -650,6 +650,13 @@
+ 		return 0;
+ 	}
+ 
++	/*
++	 * The touch IC shares lcd_rst and the panel supplies and holds them while
++	 * proximity runs with the screen off. It must drop them here, otherwise
++	 * the panel misses its reset and stays black.
++	 */
++	ss_panel_notifier_call_chain(PANEL_EVENT_PRE_POWER_ON, NULL);
++
+ 	/* vdd->panel_dead flag is set when esd interrupt occurs,
+ 	 * and should be released when display connection is confirmed and
+ 	 * before start to read DDI MTP during dipslay on sequence.
+diff --git a/techpack/display/msm/samsung/ss_panel_notify.h b/techpack/display/msm/samsung/ss_panel_notify.h
+--- a/techpack/display/msm/samsung/ss_panel_notify.h
++++ b/techpack/display/msm/samsung/ss_panel_notify.h
+@@ -35,6 +35,7 @@
+ 	PANEL_EVENT_TEST_MODE_CHANGED,
+ 	PANEL_EVENT_SCREEN_MODE_CHANGED,
+ 	PANEL_EVENT_ESD,
++	PANEL_EVENT_PRE_POWER_ON,	/* synchronous, before panel power and reset */
+ };
+ 
+ enum panel_notifier_event_ub_con_state {
